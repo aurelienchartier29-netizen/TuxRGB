@@ -1,0 +1,15 @@
+/target
+/build
+/build-flatpak
+/.flatpak-builder
+/build-openrgb
+*.AppImage.zsync
+__pycache__/
+# Built binaries go to GitHub Releases, not into the repository.
+/dist/*.AppImage
+/dist/*.AppImage.sha256
+/dist/*.exe
+/dist/*.exe.sha256
+# Training outputs of tools/ai-effects (the app ships the compressed copy).
+/tools/ai-effects/model.txai
+/tools/ai-effects/venv/

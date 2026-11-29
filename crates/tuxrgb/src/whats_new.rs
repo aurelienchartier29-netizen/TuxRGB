@@ -1,0 +1,65 @@
+//! "Quoi de neuf" (4.2): after an update, a card on the home page with the
+//! highlights of the new version, once. Not after a first installation
+//! (the setup wizard shows the essentials), nor for a version without
+//! highlights here.
+
+use crate::ui::icons;
+
+pub struct Item {
+    pub glyph: char,
+    pub title: &'static str,
+    pub text: &'static str,
+}
+
+/// The version as its highlights are keyed: major.minor ("4.2").
+pub fn version_key() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    v.split('.').take(2).collect::<Vec<_>>().join(".")
+}
+
+/// Highlights of a version (French source strings, translated on display).
+pub fn items(version: &str) -> &'static [Item] {
+    match version {
+        "4.2" => &[
+            Item {
+                glyph: icons::AUTO_AWESOME,
+                title: "Effets créés par l'IA",
+                text: "Effets → Créer avec l'IA : décrivez une ambiance, TuxRGB crée l'effet. Un modèle dédié, intégré, tout en local.",
+            },
+            Item {
+                glyph: icons::PALETTE,
+                title: "Vos effets dans la galerie",
+                text: "Comme les autres : réglages, renommer, régénérer, supprimer, et appareil par appareil.",
+            },
+            Item {
+                glyph: icons::SPEED,
+                title: "Sans coût en plus",
+                text: "L'IA ne tourne que pendant la création ; l'effet utilise ensuite le moteur habituel.",
+            },
+        ],
+        _ => &[],
+    }
+}
+
+/// The card is due: an update to a version with highlights, not seen yet.
+pub fn due(seen: Option<&str>, onboarded: bool) -> bool {
+    let key = version_key();
+    onboarded && seen != Some(key.as_str()) && !items(&key).is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_once_after_an_update_only() {
+        let key = version_key();
+        if items(&key).is_empty() {
+            return;
+        }
+        assert!(due(None, true), "update from a version without the card");
+        assert!(due(Some("4.1"), true));
+        assert!(!due(Some(&key), true), "already seen");
+        assert!(!due(None, false), "first installation");
+    }
+}
