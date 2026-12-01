@@ -1,0 +1,73 @@
+From: TuxRGB
+Subject: [PATCH] DetectionManager: detect HID devices before scanning I2C
+
+Detection ran the I2C stages first (buses, devices, DRAM SPD, PCI) and the
+HID detectors only afterwards. Scanning the I2C buses can take seconds
+(SMBus RAM and motherboard probes, GPU DDC buses), while HID detection takes
+a fraction of a second: keyboards, mice, headsets, fan hubs and the USB
+lighting controllers of most motherboards were waiting for it. HID (and
+wrapped HID) detection now runs first; the I2C stages, USB serial and the
+other detectors follow in their usual order. Nothing else changes (same
+detectors, same settings); only the progress percentage is no longer
+monotonic, which OpenRGB only shows in its own window.
+
+--- a/DetectionManager.cpp
++++ b/DetectionManager.cpp
+@@ -1138,25 +1138,12 @@
+                                         + detection_percent_usb_serial_count;
+ 
+     /*-----------------------------------------------------*\
+-    | Detect I2C interfaces                                 |
+-    \*-----------------------------------------------------*/
+-    BackgroundDetectI2CBuses();
+-
+-    /*-----------------------------------------------------*\
+-    | Detect I2C devices                                    |
++    | TuxRGB: HID devices first. They are found in a       |
++    | fraction of a second, while scanning the I2C buses   |
++    | (SMBus RAM and motherboards, GPUs) can take seconds: |
++    | keyboards, mice, fan hubs and USB motherboard        |
++    | controllers no longer wait for it.                   |
+     \*-----------------------------------------------------*/
+-    BackgroundDetectI2CDevices(detector_settings);
+-
+-    /*-----------------------------------------------------*\
+-    | Detect I2C DRAM devices                               |
+-    \*-----------------------------------------------------*/
+-    BackgroundDetectI2CDRAMDevices(detector_settings);
+-
+-    /*-----------------------------------------------------*\
+-    | Detect I2C PCI devices                                |
+-    \*-----------------------------------------------------*/
+-    BackgroundDetectI2CPCIDevices(detector_settings);
+-
+     /*-----------------------------------------------------*\
+     | Detect HID devices                                    |
+     \*-----------------------------------------------------*/
+@@ -1248,6 +1235,26 @@
+ #endif
+ 
+     /*-----------------------------------------------------*\
++    | Detect I2C interfaces                                 |
++    \*-----------------------------------------------------*/
++    BackgroundDetectI2CBuses();
++
++    /*-----------------------------------------------------*\
++    | Detect I2C devices                                    |
++    \*-----------------------------------------------------*/
++    BackgroundDetectI2CDevices(detector_settings);
++
++    /*-----------------------------------------------------*\
++    | Detect I2C DRAM devices                               |
++    \*-----------------------------------------------------*/
++    BackgroundDetectI2CDRAMDevices(detector_settings);
++
++    /*-----------------------------------------------------*\
++    | Detect I2C PCI devices                                |
++    \*-----------------------------------------------------*/
++    BackgroundDetectI2CPCIDevices(detector_settings);
++
++    /*-----------------------------------------------------*\
+     | Detect USB Serial devices                             |
+     \*-----------------------------------------------------*/
+     BackgroundDetectUSBSerialDevices(detector_settings);
