@@ -1,0 +1,433 @@
+//! Game controllers (4.6, Linux): the "Manettes" page.
+//!
+//! What Linux lets a program change on a game controller, without a driver
+//! of TuxRGB's own and without root:
+//!
+//! * the light of the Xbox button, with the `xone` driver (USB cable or Xbox
+//!   Wireless Adapter): LED `gip*:white:status`, 0–50, put back to 20 by the
+//!   driver at each connection – TuxRGB writes the chosen value again each
+//!   time the controller connects;
+//! * the HOME button light (0–15) and the four player lights of Nintendo
+//!   Switch controllers (`hid-nintendo`).
+//!
+//! The light bar of PlayStation controllers is driven by the RGB effects
+//! (OpenRGB, like the other devices): the page says so and points there.
+//! Xbox controllers driven by `xpad` or connected over Bluetooth have no
+//! light Linux can change.
+//!
+//! A brightness is written straight into sysfs when the file is writable,
+//! else through systemd-logind (`Session.SetBrightness`), which lets the user
+//! of the active session change any LED of their seat, like the backlight of
+//! a laptop screen. Nothing is installed for it and no file is made writable
+//! for other users. Batteries and firmware versions are read from the same
+//! devices; connections are followed through the kernel's uevents (a thread
+//! asleep in `recv`, no polling).
+//!
+//! Firmware updates stay with the makers' own tools (Xbox Accessories,
+//! PlayStation Accessories, a Switch console): the page says how, with the
+//! official page.
+
+#[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
+pub mod sysfs;
+#[cfg(target_os = "linux")]
+mod uevent;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Settings of the controllers, saved in the configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControllersConfig {
+    /// By controller key ([`Controller::key`]).
+    pub pads: BTreeMap<String, PadSettings>,
+    /// The lights of the controllers go dark with the lighting (switch,
+    /// screens off, sleep) and come back with it.
+    pub follow_lighting: bool,
+}
+
+impl Default for ControllersConfig {
+    fn default() -> Self {
+        Self {
+            pads: BTreeMap::new(),
+            follow_lighting: true,
+        }
+    }
+}
+
+/// What the user set on one controller. `None`: left as the driver sets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadSettings {
+    /// Light of the Xbox / HOME button, in percent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<u8>,
+    /// Player lights: bit `n` is light `n + 1`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub players: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Family {
+    Xbox,
+    PlayStation,
+    Nintendo,
+    Other,
+}
+
+/// How the controller is connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Link {
+    Usb,
+    Bluetooth,
+    /// Xbox Wireless Adapter (xone).
+    XboxAdapter,
+    Other,
+}
+
+impl Link {
+    pub fn label(self) -> &'static str {
+        match self {
+            Link::Usb => "USB",
+            Link::Bluetooth => "Bluetooth",
+            Link::XboxAdapter => "Adaptateur sans fil Xbox",
+            Link::Other => "Connexion inconnue",
+        }
+    }
+}
+
+/// `capacity_level` of a battery without a percentage (xone, Nintendo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatteryLevel {
+    Critical,
+    Low,
+    Normal,
+    High,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: Option<u8>,
+    pub level: Option<BatteryLevel>,
+    pub charging: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LedRole {
+    /// Xbox or HOME button.
+    Button,
+    /// Player light 1–4.
+    Player(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Led {
+    pub role: LedRole,
+    /// Name under /sys/class/leds.
+    pub name: String,
+    pub max: u32,
+    /// Brightness right now (the kernel's value).
+    pub value: u32,
+}
+
+/// One controller, as the page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Controller {
+    /// `vvvv:pppp`, plus `/<serial or address>` when the kernel knows one:
+    /// the settings follow the controller from one connection to the next.
+    pub key: String,
+    /// Name given by the driver ("Microsoft Xbox Controller"…).
+    pub name: String,
+    pub vendor: u16,
+    pub product: u16,
+    pub family: Family,
+    pub link: Link,
+    /// Kernel driver ("xone-gip-gamepad", "playstation", "nintendo"…).
+    pub driver: String,
+    pub battery: Option<Battery>,
+    pub firmware: Option<String>,
+    /// Lights TuxRGB can set (Xbox / HOME button, player lights).
+    pub leds: Vec<Led>,
+    /// PlayStation light bar: driven by the RGB effects.
+    pub light_bar: bool,
+    /// The light bar's device node cannot be opened (Bluetooth without
+    /// TuxRGB's udev rules): the RGB effects cannot reach it.
+    pub hidraw_denied: bool,
+    /// The last light change was refused.
+    pub error: Option<String>,
+    /// Device directory in sysfs (uevents of its battery).
+    pub sys: std::path::PathBuf,
+}
+
+impl Controller {
+    /// Name shown on the card (French source string when known).
+    pub fn title(&self) -> String {
+        if let Some(model) = model(self.vendor, self.product) {
+            return crate::i18n::t(model).to_owned();
+        }
+        let generic = match (self.family, self.vendor) {
+            (Family::Xbox, MICROSOFT) => Some("Manette Xbox"),
+            (Family::PlayStation, _) => Some("Manette PlayStation"),
+            (Family::Nintendo, _) => Some("Manette Nintendo"),
+            _ => None,
+        };
+        match generic {
+            Some(g) => crate::i18n::t(g).to_owned(),
+            None => self.name.clone(),
+        }
+    }
+
+    pub fn button(&self) -> Option<&Led> {
+        self.leds.iter().find(|l| l.role == LedRole::Button)
+    }
+
+    pub fn players(&self) -> impl Iterator<Item = &Led> {
+        self.leds
+            .iter()
+            .filter(|l| matches!(l.role, LedRole::Player(_)))
+    }
+
+    /// Player lights on right now, as a [`PadSettings::players`] mask.
+    pub fn players_mask(&self) -> u8 {
+        self.players().fold(0, |m, l| match l.role {
+            LedRole::Player(n @ 1..=8) if l.value > 0 => m | 1 << (n - 1),
+            _ => m,
+        })
+    }
+
+    /// How the firmware is updated, with the maker's page.
+    pub fn update_help(&self) -> Option<(&'static str, &'static str)> {
+        match self.family {
+            Family::Xbox if self.vendor == MICROSOFT => Some((
+                "Avec l'application Accessoires Xbox sous Windows ou une console Xbox (câble USB ou adaptateur sans fil Xbox, pas en Bluetooth).",
+                "https://support.xbox.com/help/hardware-network/controller/update-xbox-wireless-controller",
+            )),
+            // PlayStation Accessories handles the DualSense and the
+            // DualSense Edge only.
+            Family::PlayStation if matches!(self.product, 0x0ce6 | 0x0df2) => Some((
+                "Avec l'application PlayStation Accessories sous Windows ou une PS5.",
+                "https://controller.dl.playstation.net/controller/lang/en/2100004.html",
+            )),
+            Family::Nintendo => Some((
+                "Depuis une console Nintendo Switch : Paramètres de la console → Manettes et capteurs → Mettre à jour les manettes.",
+                "https://en-americas-support.nintendo.com/app/answers/detail/a_id/26321",
+            )),
+            _ => None,
+        }
+    }
+}
+
+const MICROSOFT: u16 = 0x045e;
+const SONY: u16 = 0x054c;
+const NINTENDO: u16 = 0x057e;
+
+/// Marketing name of the models whose USB identifiers are certain.
+fn model(vendor: u16, product: u16) -> Option<&'static str> {
+    Some(match (vendor, product) {
+        (SONY, 0x0ce6) => "DualSense",
+        (SONY, 0x0df2) => "DualSense Edge",
+        (SONY, 0x05c4 | 0x09cc | 0x0ba0) => "DualShock 4",
+        (NINTENDO, 0x2009) => "Manette Pro Nintendo Switch",
+        (NINTENDO, 0x2006) => "Joy-Con gauche",
+        (NINTENDO, 0x2007) => "Joy-Con droit",
+        (MICROSOFT, 0x028e) => "Manette Xbox 360",
+        (MICROSOFT, 0x02d1 | 0x02dd) => "Manette Xbox One",
+        (MICROSOFT, 0x02ea) => "Manette Xbox One S",
+        (MICROSOFT, 0x02e3) => "Manette Xbox Elite",
+        (MICROSOFT, 0x0b00) => "Manette Xbox Elite Series 2",
+        (MICROSOFT, 0x0b0a) => "Xbox Adaptive Controller",
+        (MICROSOFT, 0x0b12) => "Manette Xbox Series X|S",
+        _ => return None,
+    })
+}
+
+/// Family from the USB vendor, else from the driver (Xbox-compatible pads
+/// of other brands).
+fn family(vendor: u16, driver: &str) -> Family {
+    match vendor {
+        MICROSOFT => Family::Xbox,
+        SONY => Family::PlayStation,
+        NINTENDO => Family::Nintendo,
+        _ if driver.starts_with("xone") || driver == "xpad" || driver == "xpadneo" => Family::Xbox,
+        _ if driver == "playstation" => Family::PlayStation,
+        _ if driver == "nintendo" => Family::Nintendo,
+        _ => Family::Other,
+    }
+}
+
+/// Raw brightness for a percentage.
+pub fn raw(percent: u8, max: u32) -> u32 {
+    (u32::from(percent.min(100)) * max + 50) / 100
+}
+
+/// Percentage of a raw brightness.
+pub fn percent(raw: u32, max: u32) -> u8 {
+    if max == 0 {
+        return 0;
+    }
+    ((raw.min(max) * 100 + max / 2) / max) as u8
+}
+
+/// To the controllers thread.
+#[derive(Clone, Debug)]
+pub enum Command {
+    Configure(ControllersConfig),
+    /// The lighting is dark (`true`) or lit again.
+    Dark(bool),
+    /// The page is shown: batteries are read again every few seconds.
+    Visible(bool),
+    Rescan,
+    /// A kernel uevent of a watched subsystem.
+    Uevent {
+        action: String,
+        subsystem: String,
+        devpath: String,
+    },
+}
+
+#[cfg(target_os = "linux")]
+pub use service::{ControllerService, use_demo_root};
+
+/// PlayStation controller models whose light bar OpenRGB drives, by USB
+/// product (Sony): DualShock 4 (two models), DualSense, DualSense Edge.
+const PLAYSTATION_BLUETOOTH: [u16; 4] = [0x05c4, 0x09cc, 0x0ce6, 0x0df2];
+
+/// udev rules giving the logged-in user access to the PlayStation
+/// controllers connected over Bluetooth, so the RGB effects reach their light
+/// bar: OpenRGB's own rules only match the USB device. Added to the rules
+/// TuxRGB installs with OpenRGB's.
+pub fn udev_rules() -> String {
+    let mut out = String::from(
+        "\n# TuxRGB 4.6 – PlayStation controllers over Bluetooth (light bar):\n\
+         # access for the logged-in user only.\n",
+    );
+    for product in PLAYSTATION_BLUETOOTH {
+        out.push_str(&format!(
+            "KERNEL==\"hidraw*\", KERNELS==\"0005:{SONY:04X}:{product:04X}.*\", TAG+=\"uaccess\", TAG+=\"TuxRGB_Controller\"\n"
+        ));
+    }
+    out
+}
+
+/// No controller support outside Linux yet (Windows: next version).
+#[cfg(not(target_os = "linux"))]
+pub struct ControllerService;
+
+#[cfg(not(target_os = "linux"))]
+impl ControllerService {
+    pub fn spawn(_events: impl Fn(Vec<Controller>) + Send + 'static) -> std::io::Result<Self> {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    pub fn send(&self, _cmd: Command) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentages_and_raw_values_round_trip() {
+        // Every level of the lights TuxRGB sets (HOME 0–15, Xbox 0–50).
+        for max in [1, 15, 50] {
+            for r in 0..=max {
+                assert_eq!(raw(percent(r, max), max), r, "max {max}, raw {r}");
+            }
+        }
+        assert_eq!(raw(40, 50), 20);
+        assert_eq!(raw(100, 15), 15);
+        assert_eq!(raw(0, 50), 0);
+        assert_eq!(percent(20, 50), 40);
+        assert_eq!(percent(3, 0), 0);
+    }
+
+    #[test]
+    fn names_and_update_pages() {
+        let mut c = Controller {
+            key: "045e:0b12".into(),
+            name: "Microsoft Xbox Controller".into(),
+            vendor: MICROSOFT,
+            product: 0x0b12,
+            family: Family::Xbox,
+            link: Link::XboxAdapter,
+            driver: "xone-gip-gamepad".into(),
+            battery: None,
+            firmware: None,
+            leds: vec![],
+            light_bar: false,
+            hidraw_denied: false,
+            error: None,
+            sys: Default::default(),
+        };
+        assert_eq!(c.title(), "Manette Xbox Series X|S");
+        assert!(
+            c.update_help()
+                .unwrap()
+                .1
+                .starts_with("https://support.xbox.com/")
+        );
+        // A third-party pad on xpad: its own name, no Microsoft update page.
+        c.vendor = 0x0e6f;
+        c.product = 0x02a4;
+        c.name = "PDP Xbox Wired Controller".into();
+        assert_eq!(c.title(), "PDP Xbox Wired Controller");
+        assert!(c.update_help().is_none());
+        // DualShock 4: not handled by PlayStation Accessories.
+        c.vendor = SONY;
+        c.product = 0x09cc;
+        c.family = Family::PlayStation;
+        assert_eq!(c.title(), "DualShock 4");
+        assert!(c.update_help().is_none());
+        c.product = 0x0ce6;
+        assert!(c.update_help().unwrap().1.contains("playstation.net"));
+    }
+
+    #[test]
+    fn families_come_from_the_vendor_then_the_driver() {
+        assert_eq!(family(MICROSOFT, "hid-generic"), Family::Xbox);
+        assert_eq!(family(0x0e6f, "xpad"), Family::Xbox);
+        assert_eq!(family(0x20d6, "xone-gip-gamepad"), Family::Xbox);
+        assert_eq!(family(0x2dc8, "hid-generic"), Family::Other);
+        assert_eq!(family(NINTENDO, "nintendo"), Family::Nintendo);
+    }
+
+    #[test]
+    fn bluetooth_rules_match_the_hid_devices() {
+        let rules = udev_rules();
+        assert!(rules.contains(
+            r#"KERNEL=="hidraw*", KERNELS=="0005:054C:0CE6.*", TAG+="uaccess", TAG+="TuxRGB_Controller""#
+        ));
+        assert_eq!(rules.matches("TAG+=\"uaccess\"").count(), 4);
+        // Nothing but matches and access for the user at the seat.
+        for line in rules
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            assert!(!line.contains("RUN") && !line.contains("MODE"), "{line}");
+        }
+    }
+
+    #[test]
+    fn settings_without_lights_are_not_written_out() {
+        let mut config = ControllersConfig::default();
+        config.pads.insert(
+            "045e:0b12".into(),
+            PadSettings {
+                button: Some(60),
+                players: None,
+            },
+        );
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains("\"button\":60"), "{text}");
+        assert!(!text.contains("players"), "{text}");
+        let back: ControllersConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, config);
+        // An older configuration: follows the lighting, nothing set.
+        let old: ControllersConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, ControllersConfig::default());
+        assert!(old.follow_lighting);
+    }
+}
