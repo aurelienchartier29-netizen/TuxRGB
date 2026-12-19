@@ -1,0 +1,59 @@
+From: TuxRGB
+Subject: [PATCH] MSIMotherboard761Controller: send the setup again in direct mode
+
+After a system sleep (S3) the board forgets its setup: the LED count of
+each ARGB header, the Gen1 mode of the ports and the global RGB switch.
+The controller only sent the setup again when something in it changed, so
+after a resume part of the LEDs stayed off until a zone was resized
+(TuxRGB 4.6.1 bug report, MSI MAG B850 TOMAHAWK MAX WIFI, MS-7E62).
+
+Every request for direct mode while already in direct mode now re-arms
+the global switch check and the Gen1 switch of the ports already set up,
+and marks the setup to be sent: the next update sends all of it again.
+TuxRGB requests direct mode after each resume (and when it reloads its
+devices), so the headers come back with the right LED counts.
+
+--- a/Controllers/MSIMotherboardController/MSIMotherboard761Controller/MSIMotherboard761Controller.cpp
++++ b/Controllers/MSIMotherboardController/MSIMotherboard761Controller/MSIMotherboard761Controller.cpp
+@@ -11,6 +11,8 @@
+ |                                                           |
+ |   This file is part of the OpenRGB project                |
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
++|                                                           |
++|   Modified by TuxRGB: setup sent again in direct mode     |
+ \*---------------------------------------------------------*/
+ 
+ #include <chrono>
+@@ -1027,6 +1029,32 @@
+         current_mode = MSI_MODE_DIRECT_DUMMY;
+     }
+ 
++    /*-----------------------------------------------------*\
++    | Modified by TuxRGB, 2026-12-19.                       |
++    | The board forgets its setup when the system sleeps    |
++    | (S3): the LED counts of the headers, their Gen1 mode  |
++    | and the global RGB switch. Only a change was sent     |
++    | again, so after a resume part of the LEDs stayed off  |
++    | until a zone was resized. Each request for direct     |
++    | mode (TuxRGB makes one after a resume) now sends all  |
++    | of it again with the next update.                     |
++    \*-----------------------------------------------------*/
++    if(mode && was_direct && setup_data)
++    {
++        global_switch_checked = false;
++
++        for(unsigned char port = 0; port < 4; port++)
++        {
++            if(gen1_initialized[port])
++            {
++                gen1_initialized[port] = false;
++                gen1_pending[port]     = true;
++            }
++        }
++
++        setup_dirty = true;
++    }
++
+     if(mode && !was_direct && setup_data && supported_zones)
+     {
+         for(std::size_t i = 0; i < supported_zones->size(); i++)
