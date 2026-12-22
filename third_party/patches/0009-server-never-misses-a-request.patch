@@ -1,0 +1,493 @@
+From: TuxRGB
+Subject: [PATCH] NetworkServer: never miss a queued request
+
+Each controller has a thread that processes the requests queued for it. It
+waited on a condition variable without checking whether something was
+already in its queue. A request that arrived while the thread was not
+waiting (it had just been created, or was between its last request and the
+wait) was only processed when the next one came:
+
+- right after the detection, the client's first question about a controller
+  got no answer. On a loaded machine (a desktop session that starts), one
+  start of TuxRGB out of ten lost its first connection that way, and the
+  LEDs came on six seconds later than they should;
+- a colour update missed the same way leaves its device on the previous
+  colour, and a client that waits for the acknowledgement waits for ever;
+- the order to end missed the same way leaves SetControllers joining that
+  thread for ever, with the mutexes of the whole server.
+
+The signal is now a flag, set and checked under the same mutex, which is no
+longer held while a request is processed. The thread that sends the update
+notifications of a client had the same flaw when it is told to stop.
+
+A queued request also refers to its client, which could be deleted before
+the request was processed (a client that leaves while a slow device is
+being written). A client is now taken out of the list first, and deleted
+once none of its requests is left.
+
+The lists of clients read by the Signal* functions (detection progress,
+device list) are protected by their mutex, a client can connect meanwhile.
+
+A request for a controller that does not exist (any more) is answered with
+NET_PACKET_STATUS_ERROR_INVALID_ID instead of OK.
+
+See every_start_finds_the_devices_at_once and every_update_is_acknowledged
+in crates/tuxrgb-openrgb/tests/openrgb_e2e.rs.
+
+--- a/NetworkServer.cpp
++++ b/NetworkServer.cpp
+@@ -8,7 +8,8 @@
+ |   This file is part of the OpenRGB project                |
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
+ |                                                           |
+-|   Modified by TuxRGB: clients must prove they are TuxRGB  |
++|   Modified by TuxRGB: clients must prove they are TuxRGB, |
++|   and requests are never missed (queue threads)           |
+ \*---------------------------------------------------------*/
+ 
+ #include <cstring>
+@@ -143,6 +144,98 @@
+ \*---------------------------------------------------------*/
+ const char* NETWORKSERVER = "NetworkServer";
+ 
++/*---------------------------------------------------------*\
++| TuxRGB: the queue threads (one per controller, one for    |
++| the profiles) waited for their signal without checking    |
++| what it stands for.  A request queued while the thread    |
++| was not waiting yet (just created, or between its last    |
++| request and the wait) was missed until the next one: the  |
++| client got no answer.  An order to stop missed the same   |
++| way left SetControllers joining that thread forever, the  |
++| whole server with it.                                     |
++|                                                           |
++| The signal is now a flag, set and checked under the same  |
++| mutex, which is not held while a request is processed.    |
++\*---------------------------------------------------------*/
++static void SignalQueueThread(NetworkServerControllerThread* queue_thread)
++{
++    {
++        std::lock_guard<std::mutex> start_lock(queue_thread->start_mutex);
++        queue_thread->signalled = true;
++    }
++
++    queue_thread->start_cv.notify_all();
++}
++
++static void WaitForSignal(NetworkServerControllerThread* queue_thread)
++{
++    std::unique_lock<std::mutex> start_lock(queue_thread->start_mutex);
++    queue_thread->start_cv.wait(start_lock, [queue_thread]{ return queue_thread->signalled; });
++    queue_thread->signalled = false;
++}
++
++static void QueueRequest(NetworkServerControllerThread* queue_thread, NetworkClientInfo* client_info, const NetPacketHeader& header, unsigned char* data)
++{
++    NetworkServerControllerThreadQueueEntry new_entry;
++    new_entry.data          = data;
++    new_entry.header        = header;
++    new_entry.client_info   = client_info;
++
++    client_info->client_queued_requests++;
++
++    {
++        std::lock_guard<std::mutex> queue_lock(queue_thread->queue_mutex);
++        queue_thread->queue.push(new_entry);
++    }
++
++    SignalQueueThread(queue_thread);
++}
++
++static bool NextRequest(NetworkServerControllerThread* queue_thread, NetworkServerControllerThreadQueueEntry& queue_entry)
++{
++    std::lock_guard<std::mutex> queue_lock(queue_thread->queue_mutex);
++
++    if(queue_thread->queue.empty())
++    {
++        return(false);
++    }
++
++    queue_entry = queue_thread->queue.front();
++    queue_thread->queue.pop();
++
++    return(true);
++}
++
++/*---------------------------------------------------------*\
++| TuxRGB: a queued request refers to its client.  A client  |
++| already out of the list is deleted once none is left (its |
++| socket is shut down: nobody stays blocked sending to it). |
++| Returns false after max_wait, the client is then kept.    |
++\*---------------------------------------------------------*/
++static bool DeleteClient(NetworkClientInfo* client_info, std::chrono::milliseconds max_wait)
++{
++    if(client_info->client_sock != INVALID_SOCKET)
++    {
++        shutdown(client_info->client_sock, SD_BOTH);
++    }
++
++    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + max_wait;
++
++    while(client_info->client_queued_requests > 0)
++    {
++        if(std::chrono::steady_clock::now() >= deadline)
++        {
++            return(false);
++        }
++
++        std::this_thread::sleep_for(1ms);
++    }
++
++    delete client_info;
++
++    return(true);
++}
++
+ NetworkClientInfo::NetworkClientInfo()
+ {
+     client_string           = "Client";
+@@ -155,6 +248,7 @@
+     client_is_local_client  = false;
+     client_send_thread      = nullptr;
+     client_send_running     = false;
++    client_queued_requests  = 0;
+ }
+ 
+ NetworkClientInfo::~NetworkClientInfo()
+@@ -170,7 +264,14 @@
+         \*-------------------------------------------------*/
+         if(client_send_thread)
+         {
+-            client_send_running = false;
++            {
++                /*-----------------------------------------*\
++                | TuxRGB: under the mutex the thread checks |
++                | it with, or it could be missed            |
++                \*-----------------------------------------*/
++                std::lock_guard<std::mutex> queue_lock(client_send_mutex);
++                client_send_running = false;
++            }
+             shutdown(client_sock, SD_BOTH);
+             client_send_cv.notify_all();
+             client_send_thread->join();
+@@ -639,6 +740,7 @@
+ 
+     profilemanager_thread->id                       = 0;
+     profilemanager_thread->index                    = 0;
++    profilemanager_thread->signalled                = false;
+     profilemanager_thread->online                   = true;
+     profilemanager_thread->thread                   = new std::thread(&NetworkServer::ProfileManagerListenThread, this, profilemanager_thread);
+ 
+@@ -659,12 +761,8 @@
+ 
+     ServerClientsMutex.lock();
+ 
+-    for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+-    {
+-        delete ServerClients[client_idx];
+-    }
+-
+-    ServerClients.clear();
++    std::vector<NetworkClientInfo*> closing_clients;
++    closing_clients.swap(ServerClients);
+ 
+     for(curr_socket = 0; curr_socket < socket_count; curr_socket++)
+     {
+@@ -674,6 +772,15 @@
+ 
+     ServerClientsMutex.unlock();
+ 
++    /*-----------------------------------------------------*\
++    | TuxRGB: without the mutex, a thread that finishes a   |
++    | request may need it                                   |
++    \*-----------------------------------------------------*/
++    for(std::size_t client_idx = 0; client_idx < closing_clients.size(); client_idx++)
++    {
++        DeleteClient(closing_clients[client_idx], 1000ms);
++    }
++
+     for(curr_socket = 0; curr_socket < socket_count; curr_socket++)
+     {
+         if(ConnectionThread[curr_socket])
+@@ -691,7 +798,7 @@
+     if(profilemanager_thread)
+     {
+         profilemanager_thread->online = false;
+-        profilemanager_thread->start_cv.notify_all();
++        SignalQueueThread(profilemanager_thread);
+         profilemanager_thread->thread->join();
+         delete profilemanager_thread->thread;
+         delete profilemanager_thread;
+@@ -837,6 +944,7 @@
+ 
+             new_controller_thread->id                       = controller_ids[controller_id_idx].id;
+             new_controller_thread->index                    = (unsigned int)controller_id_idx;
++            new_controller_thread->signalled                = false;
+             new_controller_thread->online                   = true;
+             new_controller_thread->thread                   = new std::thread(&NetworkServer::ControllerListenThread, this, new_controller_thread);
+ 
+@@ -857,9 +965,10 @@
+     for(std::size_t controller_thread_old_idx = 0; controller_thread_old_idx < controller_threads_old.size(); controller_thread_old_idx++)
+     {
+         controller_threads_old[controller_thread_old_idx]->online   = false;
+-        controller_threads_old[controller_thread_old_idx]->start_cv.notify_all();
++        SignalQueueThread(controller_threads_old[controller_thread_old_idx]);
+         controller_threads_old[controller_thread_old_idx]->thread->join();
+         delete controller_threads_old[controller_thread_old_idx]->thread;
++        delete controller_threads_old[controller_thread_old_idx];
+     }
+ 
+     /*-----------------------------------------------------*\
+@@ -911,6 +1020,8 @@
+         | Indicate to the clients that the profile list has |
+         | changed                                           |
+         \*-------------------------------------------------*/
++        std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+         for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+         {
+             if((ServerClients[client_idx]->client_protocol_version >= 6) && (ServerClients[client_idx]->client_flags & NET_CLIENT_FLAG_SUPPORTS_PROFILEMANAGER))
+@@ -941,6 +1052,8 @@
+     /*-----------------------------------------------------*\
+     | Indicate to the clients that detection has completed  |
+     \*-----------------------------------------------------*/
++    std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+     for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+     {
+         SendRequest_DetectionCompleted(ServerClients[client_idx]);
+@@ -955,6 +1068,8 @@
+     /*-----------------------------------------------------*\
+     | Indicate to the clients detection progress changed    |
+     \*-----------------------------------------------------*/
++    std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+     for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+     {
+         SendRequest_DetectionProgress(ServerClients[client_idx], detection_percent, detection_string);
+@@ -966,6 +1081,8 @@
+     /*-----------------------------------------------------*\
+     | Indicate to the clients that detection has started    |
+     \*-----------------------------------------------------*/
++    std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+     for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+     {
+         SendRequest_DetectionStarted(ServerClients[client_idx]);
+@@ -978,6 +1095,8 @@
+     | Indicate to the clients that the controller list has  |
+     | changed                                               |
+     \*-----------------------------------------------------*/
++    std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+     for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+     {
+         SendRequest_DeviceListChanged(ServerClients[client_idx]);
+@@ -994,6 +1113,8 @@
+         | Indicate to the clients that the profile list has |
+         | changed                                           |
+         \*-------------------------------------------------*/
++        std::lock_guard<std::mutex> clients_lock(ServerClientsMutex);
++
+         for(unsigned int client_idx = 0; client_idx < ServerClients.size(); client_idx++)
+         {
+             if((ServerClients[client_idx]->client_protocol_version >= 6) && (ServerClients[client_idx]->client_flags & NET_CLIENT_FLAG_SUPPORTS_PROFILEMANAGER))
+@@ -1154,19 +1275,14 @@
+         \*-------------------------------------------------*/
+         if(!controller_updating)
+         {
+-            std::unique_lock<std::mutex> start_lock(this_thread->start_mutex);
+-            this_thread->start_cv.wait(start_lock);
++            NetworkServerControllerThreadQueueEntry queue_entry;
++
++            WaitForSignal(this_thread);
+ 
+-            while(this_thread->queue.size() > 0)
++            while(NextRequest(this_thread, queue_entry))
+             {
+-                NetworkServerControllerThreadQueueEntry queue_entry;
+                 NetPacketStatus                         status      = NET_PACKET_STATUS_OK;
+ 
+-                this_thread->queue_mutex.lock();
+-                queue_entry = this_thread->queue.front();
+-                this_thread->queue.pop();
+-                this_thread->queue_mutex.unlock();
+-
+                 controller_ids_mutex.lock_shared();
+ 
+                 switch(queue_entry.header.pkt_id)
+@@ -1226,6 +1342,7 @@
+                 delete[] queue_entry.data;
+ 
+                 SendAck(queue_entry.client_info, queue_entry.header.pkt_dev_id, queue_entry.header.pkt_id, status);
++                queue_entry.client_info->client_queued_requests--;
+             }
+         }
+         else
+@@ -1233,25 +1350,34 @@
+             std::this_thread::sleep_for(1ms);
+         }
+     }
++
++    /*-----------------------------------------------------*\
++    | TuxRGB: the controller is gone, nothing more can be   |
++    | queued for it.  What came meanwhile is answered too   |
++    \*-----------------------------------------------------*/
++    NetworkServerControllerThreadQueueEntry late_entry;
++
++    while(NextRequest(this_thread, late_entry))
++    {
++        delete[] late_entry.data;
++
++        SendAck(late_entry.client_info, late_entry.header.pkt_dev_id, late_entry.header.pkt_id, NET_PACKET_STATUS_ERROR_INVALID_ID);
++        late_entry.client_info->client_queued_requests--;
++    }
+ }
+ 
+ void NetworkServer::ProfileManagerListenThread(NetworkServerControllerThread* this_thread)
+ {
+     while(this_thread->online == true)
+     {
+-        std::unique_lock<std::mutex> start_lock(this_thread->start_mutex);
+-        this_thread->start_cv.wait(start_lock);
++        NetworkServerControllerThreadQueueEntry queue_entry;
+ 
+-        while(this_thread->queue.size() > 0)
++        WaitForSignal(this_thread);
++
++        while(NextRequest(this_thread, queue_entry))
+         {
+-            NetworkServerControllerThreadQueueEntry queue_entry;
+             NetPacketStatus                         status      = NET_PACKET_STATUS_OK;
+ 
+-            this_thread->queue_mutex.lock();
+-            queue_entry = this_thread->queue.front();
+-            this_thread->queue.pop();
+-            this_thread->queue_mutex.unlock();
+-
+             switch(queue_entry.header.pkt_id)
+             {
+                 case NET_PACKET_ID_PROFILEMANAGER_GET_PROFILE_LIST:
+@@ -1294,6 +1420,7 @@
+             delete[] queue_entry.data;
+ 
+             SendAck(queue_entry.client_info, queue_entry.header.pkt_dev_id, queue_entry.header.pkt_id, status);
++            queue_entry.client_info->client_queued_requests--;
+         }
+     }
+ }
+@@ -1512,16 +1639,7 @@
+             case NET_PACKET_ID_PROFILEMANAGER_GET_ACTIVE_PROFILE:
+             case NET_PACKET_ID_PROFILEMANAGER_CLEAR_ACTIVE_PROFILE:
+                 {
+-                    profilemanager_thread->queue_mutex.lock();
+-
+-                    NetworkServerControllerThreadQueueEntry new_entry;
+-                    new_entry.data                      = data;
+-                    new_entry.header                    = header;
+-                    new_entry.client_info               = client_info;
+-
+-                    profilemanager_thread->queue.push(new_entry);
+-                    profilemanager_thread->queue_mutex.unlock();
+-                    profilemanager_thread->start_cv.notify_all();
++                    QueueRequest(profilemanager_thread, client_info, header, data);
+ 
+                     delete_data = false;
+                 }
+@@ -1625,19 +1743,17 @@
+                     \*-------------------------------------*/
+                     if(match)
+                     {
+-                        controller_threads[controller_thread_idx]->queue_mutex.lock();
+-
+-                        NetworkServerControllerThreadQueueEntry new_entry;
+-                        new_entry.data                      = data;
+-                        new_entry.header                    = header;
+-                        new_entry.client_info               = client_info;
+-
+-                        controller_threads[controller_thread_idx]->queue.push(new_entry);
+-                        controller_threads[controller_thread_idx]->queue_mutex.unlock();
+-                        controller_threads[controller_thread_idx]->start_cv.notify_all();
++                        QueueRequest(controller_threads[controller_thread_idx], client_info, header, data);
+ 
+                         delete_data = false;
+                     }
++                    /*-------------------------------------*\
++                    | TuxRGB: say so in the ACK otherwise   |
++                    \*-------------------------------------*/
++                    else
++                    {
++                        status = NET_PACKET_STATUS_ERROR_INVALID_ID;
++                    }
+ 
+                     controller_threads_mutex.unlock_shared();
+                 }
+@@ -1694,23 +1810,34 @@
+ 
+ listen_done:
+ 
++    bool client_listed = false;
++
+     ServerClientsMutex.lock();
+ 
+     for(unsigned int this_idx = 0; this_idx < ServerClients.size(); this_idx++)
+     {
+         if(ServerClients[this_idx] == client_info)
+         {
+-            delete client_info;
+             ServerClients.erase(ServerClients.begin() + this_idx);
++            client_listed = true;
+             break;
+         }
+     }
+ 
+-    client_info = nullptr;
+-
+     ServerClientsMutex.unlock();
+ 
+     /*-----------------------------------------------------*\
++    | TuxRGB: once out of the list, nothing new refers to   |
++    | it; its last requests are waited for                  |
++    \*-----------------------------------------------------*/
++    if(client_listed)
++    {
++        DeleteClient(client_info, 60000ms);
++    }
++
++    client_info = nullptr;
++
++    /*-----------------------------------------------------*\
+     | Client info has changed, call the callbacks           |
+     \*-----------------------------------------------------*/
+     SignalClientInfoChanged();
+--- a/NetworkServer.h
++++ b/NetworkServer.h
+@@ -7,6 +7,8 @@
+ |                                                           |
+ |   This file is part of the OpenRGB project                |
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
++|                                                           |
++|   Modified by TuxRGB: requests are never missed           |
+ \*---------------------------------------------------------*/
+ 
+ #pragma once
+@@ -79,6 +81,12 @@
+     std::condition_variable                                                        client_send_cv;
+     std::thread*                                                                   client_send_thread;
+     std::atomic<bool>                                                              client_send_running;
++
++    /*-----------------------------------------------------*\
++    | TuxRGB: requests of this client that a queue thread   |
++    | still has to process: it is not deleted before        |
++    \*-----------------------------------------------------*/
++    std::atomic<unsigned int>                                                      client_queued_requests;
+ };
+ 
+ typedef struct
+@@ -102,6 +110,7 @@
+     std::mutex                                          queue_mutex;
+     std::mutex                                          start_mutex;
+     std::condition_variable                             start_cv;
++    bool                                                signalled;  /* TuxRGB: under start_mutex */
+     std::thread*                                        thread;
+     std::atomic<bool>                                   online;
+ } NetworkServerControllerThread;

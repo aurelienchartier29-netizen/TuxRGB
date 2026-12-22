@@ -1,0 +1,37 @@
+[Desktop Entry]
+Type=Application
+Name=TuxRGB
+GenericName=RGB Lighting Control
+GenericName[fr]=Contrôle de l'éclairage RGB
+GenericName[de]=RGB-Beleuchtungssteuerung
+GenericName[es]=Control de la iluminación RGB
+Comment=Control the RGB lighting of your whole PC (motherboard, RAM, GPU, peripherals)
+Comment[fr]=Pilotez l'éclairage RGB de tout votre PC (carte mère, RAM, GPU, périphériques)
+Comment[de]=Steuere die RGB-Beleuchtung deines ganzen PCs (Mainboard, RAM, GPU, Peripheriegeräte)
+Comment[es]=Controla la iluminación RGB de todo tu PC (placa base, RAM, GPU, periféricos)
+Exec=tuxrgb
+Icon=io.github.tuxrgb.TuxRGB
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=RGB;LED;lighting;OpenRGB;ARGB;keyboard;mouse;fan;
+Keywords[fr]=RGB;LED;éclairage;OpenRGB;ARGB;clavier;souris;ventilateur;
+Keywords[de]=RGB;LED;Beleuchtung;OpenRGB;ARGB;Tastatur;Maus;Lüfter;
+Keywords[es]=RGB;LED;iluminación;OpenRGB;ARGB;teclado;ratón;ventilador;
+StartupNotify=true
+StartupWMClass=io.github.tuxrgb.TuxRGB
+X-KDE-FormFactor=desktop;
+Actions=Minimized;ResetHardware;
+
+[Desktop Action Minimized]
+Name=Start in the system tray
+Name[fr]=Démarrer dans la zone de notification
+Name[de]=In der Systemleiste starten
+Name[es]=Iniciar en la bandeja del sistema
+Exec=tuxrgb --minimized
+
+[Desktop Action ResetHardware]
+Name=Reset hardware access
+Name[fr]=Réinitialiser l'accès matériel
+Name[de]=Hardwarezugriff zurücksetzen
+Name[es]=Restablecer el acceso al hardware
+Exec=tuxrgb --reset-hardware
