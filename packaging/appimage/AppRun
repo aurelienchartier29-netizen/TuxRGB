@@ -1,0 +1,27 @@
+#!/bin/sh
+# TuxRGB AppImage entry point.
+#
+# The Rust GUI uses the host's Wayland, Vulkan/GL and PipeWire libraries
+# (never bundled: they must match the running compositor and drivers).
+# The bundled OpenRGB server finds its own Qt 6 / hidapi / libusb /
+# mbedtls copies through its RUNPATH ($ORIGIN/lib), so no LD_LIBRARY_PATH is
+# exported here and nothing leaks into the host programs TuxRGB starts.
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$HERE}"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# A system too old for this build: said in words, not only by the loader in
+# a terminal nobody sees.
+NEEDS=2.39
+HAS="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+if [ -n "$HAS" ] && [ "$(printf '%s\n%s\n' "$NEEDS" "$HAS" | sort -V 2>/dev/null | head -n 1)" = "$HAS" ] && [ "$HAS" != "$NEEDS" ]; then
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+    fr*) MESSAGE="Ce système est trop ancien pour TuxRGB : glibc $HAS, il faut au moins la $NEEDS (Ubuntu 24.04, Debian 13, Fedora 40, Bazzite ou plus récent)." ;;
+    *) MESSAGE="This system is too old for TuxRGB: glibc $HAS, at least $NEEDS is needed (Ubuntu 24.04, Debian 13, Fedora 40, Bazzite or later)." ;;
+  esac
+  echo "$MESSAGE" >&2
+  command -v notify-send >/dev/null 2>&1 && notify-send -a TuxRGB -i dialog-error TuxRGB "$MESSAGE" 2>/dev/null
+  exit 1
+fi
+
+exec "$HERE/usr/bin/tuxrgb" "$@"
