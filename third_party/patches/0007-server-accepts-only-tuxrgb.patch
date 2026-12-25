@@ -1,0 +1,161 @@
+From: TuxRGB
+Subject: [PATCH] NetworkServer: accept only clients that send TuxRGB's token
+
+TuxRGB starts its own OpenRGB server, on 127.0.0.1, for itself only. Any
+program of the machine could still connect to it: other users, sandboxed
+programs (a Flatpak application with network access) and, on Windows,
+programs without administrator rights when TuxRGB runs as administrator.
+The protocol then gives them the server's whole device code, and its
+parsing had serious bugs (CVE-2026-18794, CVE-2026-59682, CVE-2026-59683).
+
+TuxRGB passes a random token in TUXRGB_SERVER_TOKEN (16 to 128 characters,
+a new one for each server it starts). A client must send it in its first
+packet, TUXRGB_AUTH (ID 0x54785247): before that, nothing but the packet
+header is read from it, and a client sending anything else, or a wrong
+token (compared in constant time), is disconnected. Without the variable
+the server behaves as upstream. The ID is far outside the protocol's
+range, so TuxRGB can send the packet to any server: an unmodified one
+ignores it (a client that has not chosen a protocol version gets no ACK).
+
+--- a/NetworkServer.cpp
++++ b/NetworkServer.cpp
+@@ -7,6 +7,8 @@
+ |                                                           |
+ |   This file is part of the OpenRGB project                |
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
++|                                                           |
++|   Modified by TuxRGB: clients must prove they are TuxRGB  |
+ \*---------------------------------------------------------*/
+ 
+ #include <cstring>
+@@ -45,6 +47,59 @@
+ using namespace std::chrono_literals;
+ 
+ /*---------------------------------------------------------*\
++| Modified by TuxRGB, 2026-12-19.                           |
++| TuxRGB starts this server for itself only and passes it a |
++| random token in TUXRGB_SERVER_TOKEN. A client must send   |
++| that token in its very first packet (TUXRGB_AUTH), before |
++| anything else is read from it, or it is disconnected:     |
++| other users of the machine, sandboxed programs and (on    |
++| Windows) programs without administrator rights cannot     |
++| reach the protocol. Without the variable, the server      |
++| behaves as upstream. The ID is far outside the protocol's |
++| range: an unmodified server ignores the packet (a client  |
++| that has not chosen a protocol version gets no ACK).      |
++\*---------------------------------------------------------*/
++#define NET_PACKET_ID_TUXRGB_AUTH   0x54785247u
++#define TUXRGB_TOKEN_MIN_LENGTH     16
++#define TUXRGB_TOKEN_MAX_LENGTH     128
++
++static const std::string& TuxRGBToken()
++{
++    static const std::string token = []()
++    {
++        const char* env = getenv("TUXRGB_SERVER_TOKEN");
++        std::string value = (env != NULL) ? env : "";
++
++        if((value.size() < TUXRGB_TOKEN_MIN_LENGTH) || (value.size() > TUXRGB_TOKEN_MAX_LENGTH))
++        {
++            value.clear();
++        }
++
++        return(value);
++    }();
++
++    return(token);
++}
++
++static bool TuxRGBTokenMatches(const unsigned char* data, unsigned int size)
++{
++    const std::string&  token   = TuxRGBToken();
++    unsigned char       diff    = 0;
++
++    if((data == NULL) || (size != token.size()))
++    {
++        return(false);
++    }
++
++    for(unsigned int i = 0; i < size; i++)
++    {
++        diff |= (unsigned char)(data[i] ^ (unsigned char)token[i]);
++    }
++
++    return(diff == 0);
++}
++
++/*---------------------------------------------------------*\
+ | Macros for copying data fields from set descriptor buffer |
+ | while ensuring we don't access out of bounds              |
+ \*---------------------------------------------------------*/
+@@ -470,6 +525,14 @@
+     struct addrinfo hints, *res, *result;
+ 
+     /*-----------------------------------------------------*\
++    | TuxRGB: read the token before any client connects     |
++    \*-----------------------------------------------------*/
++    if(!TuxRGBToken().empty())
++    {
++        LOG_INFO("[%s] Only clients with TuxRGB's token are accepted", NETWORKSERVER);
++    }
++
++    /*-----------------------------------------------------*\
+     | Start a TCP server and launch threads                 |
+     \*-----------------------------------------------------*/
+     char port_str[6];
+@@ -1239,6 +1302,11 @@
+ {
+     SOCKET client_sock = client_info->client_sock;
+ 
++    /*-----------------------------------------------------*\
++    | TuxRGB: see TuxRGBToken()                             |
++    \*-----------------------------------------------------*/
++    bool tuxrgb_authenticated = TuxRGBToken().empty();
++
+     LOG_INFO("[%s] Network server started", NETWORKSERVER);
+ 
+     /*-----------------------------------------------------*\
+@@ -1297,6 +1365,17 @@
+         } while(bytes_read != sizeof(header) - sizeof(header.pkt_magic));
+ 
+         /*-------------------------------------------------*\
++        | TuxRGB: before its token, nothing of a client is   |
++        | read but this header                              |
++        \*-------------------------------------------------*/
++        if(!tuxrgb_authenticated
++        && ((header.pkt_id != NET_PACKET_ID_TUXRGB_AUTH) || (header.pkt_size != TuxRGBToken().size())))
++        {
++            LOG_WARNING("[%s] Client without TuxRGB's token refused, closing listener", NETWORKSERVER);
++            goto listen_done;
++        }
++
++        /*-------------------------------------------------*\
+         | Header received, now receive the data             |
+         \*-------------------------------------------------*/
+         bytes_read = 0;
+@@ -1326,6 +1405,25 @@
+         }
+ 
+         /*-------------------------------------------------*\
++        | TuxRGB: the token, compared in constant time      |
++        \*-------------------------------------------------*/
++        if(!tuxrgb_authenticated)
++        {
++            bool match = TuxRGBTokenMatches(data, header.pkt_size);
++
++            delete[] data;
++
++            if(!match)
++            {
++                LOG_WARNING("[%s] Client with a wrong TuxRGB token refused, closing listener", NETWORKSERVER);
++                goto listen_done;
++            }
++
++            tuxrgb_authenticated = true;
++            continue;
++        }
++
++        /*-------------------------------------------------*\
+         | Entire request received, select functionality     |
+         | based on request ID                               |
+         \*-------------------------------------------------*/

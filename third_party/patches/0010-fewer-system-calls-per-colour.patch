@@ -1,0 +1,148 @@
+From: TuxRGB
+Subject: [PATCH] NetworkServer: fewer system calls for each colour update
+
+A frame of an effect is one small packet per controller, sixty times a
+second. For each of them the server made six select(), six setsockopt()
+(TCP_QUICKACK) and six recv() (the four letters of the magic one by one, the
+rest of the header, the colours), sent its acknowledgement in two packets,
+and sent the same colours back in two more (SignalUpdate, protocol 6) to
+every client that supports RGBController.
+
+- What has arrived is read in one go, up to 16 KiB, and handed out from
+  there. A client that writes a whole frame at once costs one of each call
+  per frame, whatever its number of controllers.
+- The acknowledgement goes in one send(): the client is woken up once.
+- TuxRGB's own server (started with a token, see 0007) has no other client:
+  it no longer tells TuxRGB about the colours and modes it has just been
+  sent. A client that did not read them fast enough filled its connection,
+  and the server, which sends with a lock held, stopped answering everyone
+  meanwhile: with 6000 LEDs, every light froze for a second now and then.
+  Controllers that change by themselves (zones, segments, configuration) are
+  announced as before, and so is everything on a server started without a
+  token.
+
+See thousands_of_leds_are_never_late in
+crates/tuxrgb-openrgb/tests/openrgb_e2e.rs.
+
+--- a/NetworkServer.cpp
++++ b/NetworkServer.cpp
+@@ -9,7 +9,8 @@
+ |   SPDX-License-Identifier: GPL-2.0-or-later               |
+ |                                                           |
+ |   Modified by TuxRGB: clients must prove they are TuxRGB, |
+-|   and requests are never missed (queue threads)           |
++|   requests are never missed (queue threads), and colours  |
++|   take fewer system calls                                 |
+ \*---------------------------------------------------------*/
+ 
+ #include <cstring>
+@@ -1434,6 +1435,42 @@
+     \*-----------------------------------------------------*/
+     bool tuxrgb_authenticated = TuxRGBToken().empty();
+ 
++    /*-----------------------------------------------------*\
++    | TuxRGB: whatever has arrived is read in one go, and   |
++    | handed out from there.  Every packet took six         |
++    | select(), six setsockopt() and six recv().            |
++    \*-----------------------------------------------------*/
++    std::vector<char>   received(16384);
++    int                 received_pos    = 0;
++    int                 received_len    = 0;
++
++    auto receive = [this, client_sock, &received, &received_pos, &received_len](char* buf, int len) -> int
++    {
++        if(received_pos >= received_len)
++        {
++            received_pos = 0;
++            received_len = recv_select(client_sock, received.data(), (int)received.size(), 0);
++
++            if(received_len <= 0)
++            {
++                received_len = 0;
++                return(0);
++            }
++        }
++
++        int size = received_len - received_pos;
++
++        if(size > len)
++        {
++            size = len;
++        }
++
++        memcpy(buf, &received[received_pos], size);
++        received_pos += size;
++
++        return(size);
++    };
++
+     LOG_INFO("[%s] Network server started", NETWORKSERVER);
+ 
+     /*-----------------------------------------------------*\
+@@ -1452,7 +1489,7 @@
+             /*---------------------------------------------*\
+             | Read byte of magic                            |
+             \*---------------------------------------------*/
+-            bytes_read = recv_select(client_sock, &header.pkt_magic[i], 1, 0);
++            bytes_read = receive(&header.pkt_magic[i], 1);
+ 
+             if(bytes_read <= 0)
+             {
+@@ -1479,7 +1516,7 @@
+         {
+             int tmp_bytes_read = 0;
+ 
+-            tmp_bytes_read = recv_select(client_sock, (char *)&header.pkt_dev_id + bytes_read, sizeof(header) - sizeof(header.pkt_magic) - bytes_read, 0);
++            tmp_bytes_read = receive((char *)&header.pkt_dev_id + bytes_read, sizeof(header) - sizeof(header.pkt_magic) - bytes_read);
+ 
+             bytes_read += tmp_bytes_read;
+ 
+@@ -1519,7 +1556,7 @@
+             {
+                 int tmp_bytes_read = 0;
+ 
+-                tmp_bytes_read = recv_select(client_sock, (char*)&data[(unsigned int)bytes_read], header.pkt_size - bytes_read, 0);
++                tmp_bytes_read = receive((char*)&data[(unsigned int)bytes_read], header.pkt_size - bytes_read);
+ 
+                 if(tmp_bytes_read <= 0)
+                 {
+@@ -3808,9 +3845,16 @@
+     ack_data.acked_pkt_id   = acked_pkt_id;
+     ack_data.status         = status;
+ 
++    /*-----------------------------------------------------*\
++    | TuxRGB: in one send, the client is woken up once      |
++    \*-----------------------------------------------------*/
++    char            ack[sizeof(ack_hdr) + sizeof(ack_data)];
++
++    memcpy(ack, &ack_hdr, sizeof(ack_hdr));
++    memcpy(ack + sizeof(ack_hdr), &ack_data, sizeof(ack_data));
++
+     send_in_progress.lock();
+-    send(client_info->client_sock, (const char *)&ack_hdr, sizeof(NetPacketHeader), MSG_NOSIGNAL);
+-    send(client_info->client_sock, (const char *)&ack_data, sizeof(ack_data), MSG_NOSIGNAL);
++    send(client_info->client_sock, ack, sizeof(ack), MSG_NOSIGNAL);
+     send_in_progress.unlock();
+ }
+ 
+@@ -4407,6 +4451,20 @@
+ void NetworkServer::SendRequest_RGBController_SignalUpdate(RGBController * controller_ptr, unsigned int update_reason)
+ {
+     /*-----------------------------------------------------*\
++    | TuxRGB: its own server has no other client.  It does  |
++    | not tell TuxRGB about every colour and mode TuxRGB    |
++    | has just sent, only about controllers that change by  |
++    | themselves (zones, segments, configuration)           |
++    \*-----------------------------------------------------*/
++    if(!TuxRGBToken().empty()
++    && ((update_reason == RGBCONTROLLER_UPDATE_REASON_UPDATELEDS)
++     || (update_reason == RGBCONTROLLER_UPDATE_REASON_UPDATEMODE)
++     || (update_reason == RGBCONTROLLER_UPDATE_REASON_SAVEMODE)))
++    {
++        return;
++    }
++
++    /*-----------------------------------------------------*\
+     | Find the index of this controller in the list         |
+     \*-----------------------------------------------------*/
+     std::size_t                 controller_idx      = 0;

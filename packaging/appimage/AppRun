@@ -1,0 +1,50 @@
+#!/bin/sh
+# TuxRGB AppImage entry point.
+#
+# The Rust GUI uses the host's Wayland, Vulkan/GL and PipeWire libraries
+# (never bundled for use: they must match the running compositor, drivers and
+# sound server).
+# The bundled OpenRGB server finds its own Qt 6 / hidapi / libusb /
+# mbedtls copies through its RUNPATH ($ORIGIN/lib), so no LD_LIBRARY_PATH is
+# exported here and nothing leaks into the host programs TuxRGB starts.
+HERE="$(dirname "$(readlink -f "$0")")"
+export APPDIR="${APPDIR:-$HERE}"
+export XDG_DATA_DIRS="$HERE/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# What cannot run here is said in words, not only by the loader in a
+# terminal nobody sees.
+refuse() { # French, English
+  case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
+    fr*) MESSAGE="$1" ;;
+    *) MESSAGE="$2" ;;
+  esac
+  echo "$MESSAGE" >&2
+  command -v notify-send >/dev/null 2>&1 && notify-send -a TuxRGB -i dialog-error TuxRGB "$MESSAGE" 2>/dev/null
+  exit 1
+}
+
+# No GNU C library where programs look for it (Alpine, Chimera, Void's musl
+# edition).
+[ -e /lib64/ld-linux-x86-64.so.2 ] || refuse \
+  "TuxRGB ne peut pas démarrer sur ce système : il lui faut la bibliothèque glibc, et ce système en utilise une autre (musl : Alpine, Chimera, Void musl)." \
+  "TuxRGB cannot start on this system: it needs the GNU C library (glibc), and this system uses another one (musl: Alpine, Chimera, Void musl)."
+
+# A system too old for this build.
+NEEDS=2.39
+HAS="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+if [ -n "$HAS" ] && [ "$(printf '%s\n%s\n' "$NEEDS" "$HAS" | sort -V 2>/dev/null | head -n 1)" = "$HAS" ] && [ "$HAS" != "$NEEDS" ]; then
+  refuse \
+    "Ce système est trop ancien pour TuxRGB : glibc $HAS, il faut au moins la $NEEDS (Ubuntu 24.04, Debian 13, Fedora 40, Bazzite ou plus récent)." \
+    "This system is too old for TuxRGB: glibc $HAS, at least $NEEDS is needed (Ubuntu 24.04, Debian 13, Fedora 40, Bazzite or later)."
+fi
+
+# A system without PipeWire (Void, Gentoo, Artix…): the loader would refuse to
+# start TuxRGB, without a word outside a terminal. It is lent a copy of the
+# library, which finds no server to talk to: everything works but the sound
+# and screen effects. (TuxRGB forgets this path at once: the programs it
+# starts never see it.)
+if LD_TRACE_LOADED_OBJECTS=1 "$HERE/usr/bin/tuxrgb" 2>/dev/null | grep -q 'libpipewire-0\.3\.so\.0 => not found'; then
+  export LD_LIBRARY_PATH="$HERE/usr/lib/tuxrgb/fallback${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+
+exec "$HERE/usr/bin/tuxrgb" "$@"
